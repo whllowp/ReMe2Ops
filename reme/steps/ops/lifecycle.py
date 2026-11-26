@@ -18,7 +18,7 @@ from pathlib import Path
 
 from ...components import R
 from ..base_step import BaseStep
-from .connector import broadcast_muscle_update
+from .connector import broadcast_muscle_update, emit_domain_event
 from .usage import aggregate_usage, now_iso, read_usage_records, usage_file_path
 
 HALF_LIFE_DAYS = 14.0
@@ -119,6 +119,18 @@ class OpsDecayScanStep(BaseStep):
                 }
                 await self.run_job("frontmatter_update", path=dst, metadata=tombstone)
                 demoted.append({**entry, "demoted_to": dst})
+                # Negative domain events are first-class: the unified log
+                # records the demotion next to its promote sibling so the
+                # muscle set is rebuildable from events.jsonl alone.
+                event = emit_domain_event(self.app_context, "demote", {
+                    "path": rel,
+                    "demoted_to": dst,
+                    "heat": heat,
+                    "reason": tombstone["demote_reason"],
+                    "demoted_at": tombstone["demoted_at"],
+                })
+                if not event["logged"]:
+                    self.context.response.metadata["events_dropped"] = event["reason"]
                 await broadcast_muscle_update(self, [rel], reason="demoted")
 
         self.context.response.answer = (

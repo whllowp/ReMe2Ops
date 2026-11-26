@@ -188,6 +188,9 @@ def test_cloud_wiring_job_and_maintenance_slot():
     assert job["enable_serve"] is True
     assert [step["backend"] for step in job["steps"]] == ["ops_source_index_step"]
     maintenance = [step["backend"] for step in cloud["jobs"]["ops_maintenance_cron"]["steps"]]
-    assert maintenance[-1] == "ops_source_index_step"  # sees the post-repair graph
+    # Round-3a ledger replay runs last of all; source_index still sees the
+    # post-repair graph and precedes it.
+    assert maintenance[-1] == "ops_ledger_replay_step"
     assert maintenance.index("ops_source_index_step") > maintenance.index("ops_evidence_step")
     assert maintenance.index("ops_source_index_step") > maintenance.index("ops_link_repair_step")
+    assert maintenance.index("ops_source_index_step") < maintenance.index("ops_ledger_replay_step")

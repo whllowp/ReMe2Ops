@@ -78,10 +78,16 @@ async def test_muscle_list_carries_policy_field_for_sync(tmp_path):
     assert len(response2.metadata["files"]) == 1
 
 
+# Round-8 citation gate: move reasons must quote the SOP body verbatim
+# (>= 24 chars whitespace-normalized) when the step audits with bodies.
+HOST_BODY = "Check the disk usage and flush stale caches before rotating credentials."
+GENERAL2_BODY = "Rotate the host certificates and restart the daemon with fresh keys."
+
 AUDIT_JSON = json.dumps({"moves": [
-    {"path": "digest/muscle/host-runbook.md", "action": "promote", "scope": "general", "reason": "generic"},
+    {"path": "digest/muscle/host-runbook.md", "action": "promote", "scope": "general",
+     "reason": "Check the disk usage and flush stale caches before rotating credentials"},
     {"path": "digest/muscle/general-2.md", "action": "demote", "scope": "device:edge-b", "device": "edge-b",
-     "reason": "hostnames inside"},
+     "reason": "Rotate the host certificates and restart the daemon with fresh keys"},
     {"path": "digest/muscle/unknown-path.md", "action": "promote", "scope": "general", "reason": "invented"},
     {"path": "digest/muscle/general-2.md", "action": "keep", "scope": "general", "reason": "already right"},
 ]})
@@ -107,8 +113,8 @@ def test_parse_audit_reply_drops_unknown_paths_and_bad_actions():
 @pytest.mark.asyncio
 async def test_generalize_applies_scope_moves(tmp_path, monkeypatch):
     monkeypatch.setattr("reme.steps.ops.generalize.llm_available", lambda step: True)
-    host = _write_sop(tmp_path, "digest/muscle/host-runbook.md", scope="device:edge-a")
-    general2 = _write_sop(tmp_path, "digest/muscle/general-2.md", scope="general")
+    host = _write_sop(tmp_path, "digest/muscle/host-runbook.md", scope="device:edge-a", body=HOST_BODY)
+    general2 = _write_sop(tmp_path, "digest/muscle/general-2.md", scope="general", body=GENERAL2_BODY)
 
     step = OpsGeneralizeStep(app_context=ApplicationContext(workspace_dir=str(tmp_path)),
                              file_store=Mock(spec=BaseFileStore, workspace_path=tmp_path),

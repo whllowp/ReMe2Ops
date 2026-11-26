@@ -6,12 +6,14 @@ from pathlib import Path
 from ...components import R
 from ...components.as_decision_model.base_as_decision_model import BaseAsDecisionModel
 from ...enumeration import ComponentEnum
+from ...utils import get_logger
 from ..base_step import BaseStep, Ref
-from .connector import broadcast_muscle_update
+from .connector import broadcast_muscle_update, emit_domain_event
 from .dream_audit import DEFAULT_VERIFIED_STATUS
 from .judge import judge_sops
 from .multi_objective import (
     DEFAULT_WEIGHTS,
+    OBJECTIVES,
     ideal_point_path,
     load_ideal_point,
     rank_promotion_candidates,
@@ -27,10 +29,14 @@ def policy_path(workspace: Path, metadata_dir: str) -> Path:
 
 
 def load_deployed_policy(workspace, metadata_dir: str) -> dict:
-    """Read the policy written by ops_policy_evolve; empty when absent/corrupt.
+    """Read the policy written by ops_policy_evolve; empty when absent.
 
     The replay-evolved policy is the *runtime default*; explicit job kwargs
-    (or config YAML) always win over it.
+    (or config YAML) always win over it. A corrupt file (unparseable, non
+    object, or params shape broken) recovers the last deployed params from
+    the policy.deploy event chain — round 3b symmetry with
+    ``replay.load_deployed_policy_file`` — and falls back to {} only when
+    the chain holds nothing either, loudly (warning), never silently.
     """
     path = policy_path(workspace, metadata_dir)
     if not path.is_file():
@@ -38,9 +44,23 @@ def load_deployed_policy(workspace, metadata_dir: str) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
-    params = data.get("params") if isinstance(data, dict) else None
-    return params if isinstance(params, dict) else {}
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("params"), dict):
+        return data["params"]
+
+    from .connector import read_events  # deferred: keeps the import graph flat
+    from .rebuild import rebuild_policy_chain  # deferred: rebuild imports this module
+
+    rebuilt = rebuild_policy_chain(read_events(workspace, metadata_dir)["events"])
+    record = rebuilt["state"]
+    logger = get_logger()
+    if isinstance(record, dict) and isinstance(record.get("params"), dict):
+        logger.warning(
+            f"[ops_policy] corrupt {path.name}; recovered deployed params from event chain (seq={rebuilt['last_seq']})",
+        )
+        return record["params"]
+    logger.warning(f"[ops_policy] corrupt {path.name}; no policy.deploy event available — falling back to builtin thresholds")
+    return {}
 
 
 def promotion_candidates(
@@ -118,6 +138,21 @@ class OpsMusclePromoteStep(BaseStep):
 
         # The reflex-card step (if enabled) consumes this context entry.
         self.context["promoted"] = {"from": path, "to": dst}
+        # Domain event pinned in the step body: every promotion path (usage
+        # scan, judge auto_promote, serve job) funnels through this step, so
+        # the unified log sees each promotion exactly once. The stamp's
+        # promoted_at/score fields make repeat promotions (demote → promote
+        # again) distinct occurrences instead of retried duplicates.
+        event = emit_domain_event(self.app_context, "promote", {
+            "path": path,
+            "to": dst,
+            "promoted_by": stamp.get("promoted_by", "manual"),
+            "promoted_at": stamp["promoted_at"],
+            **({"judge_probability": stamp["judge_probability"]} if "judge_probability" in stamp else {}),
+            **({"promotion_score": stamp["promotion_score"]} if "promotion_score" in stamp else {}),
+        })
+        if not event["logged"]:
+            self.context.response.metadata["events_dropped"] = event["reason"]
         await broadcast_muscle_update(self, [dst])
         self.context.response.answer = f"Promoted {path} → {dst}"
         self.context.response.metadata["promoted"] = {"from": path, "to": dst}
@@ -135,6 +170,12 @@ class OpsPromotionScanStep(BaseStep):
     min_solved/min_success_rate pair remains as a feasibility prefilter, and
     ``decision_fast_track`` still lets the decision model promote confident
     below-floor candidates.
+
+    ``min_solved_floor`` / ``min_success_rate_floor`` kwargs (deployment
+    config) are hard constraints: the dreamed policy's thresholds are clamped
+    up to them (explicit ``min_solved`` / ``min_success_rate`` kwargs remain
+    the one thing above the floors), so dreaming cannot search the evidence
+    floor away.
 
     ``independent_only`` (default false) switches the evidence basis to
     session-independent counts: repeated solves of the same SOP inside one
@@ -165,6 +206,19 @@ class OpsPromotionScanStep(BaseStep):
         min_solved = max(int(self._param("min_solved", 5)), 1)
         min_success_rate = float(self._param("min_success_rate", 0.8))
         score_threshold = float(self._param("score_threshold", 0.45))
+        # Hard evidence floors (Harmony §6 Table 2 — constraints and
+        # searchable weights are separate): the feasibility prefilter is a
+        # deployment-level constraint, not a genome entry. Precedence:
+        # explicit kwargs (a deliberate deployment choice) > hard floor >
+        # dreamed policy > builtin; policy (or absent) values are clamped up
+        # to the floor, so a dreamed min_solved=1/rate=0.5 grid candidate can
+        # never search the evidence floor away.
+        solved_floor = self.kwargs.get("min_solved_floor")
+        if solved_floor is not None and self.kwargs.get("min_solved") is None:
+            min_solved = max(min_solved, int(solved_floor))
+        rate_floor = self.kwargs.get("min_success_rate_floor")
+        if rate_floor is not None and self.kwargs.get("min_success_rate") is None:
+            min_success_rate = max(min_success_rate, float(rate_floor))
         weights = {
             "rate": float(self._param("lambda_rate", DEFAULT_WEIGHTS["rate"])),
             "solved": float(self._param("lambda_solved", DEFAULT_WEIGHTS["solved"])),
@@ -198,6 +252,16 @@ class OpsPromotionScanStep(BaseStep):
         vectors = [{key: candidate[key] for key in ("rate", "solved", "breadth")} for candidate in candidates]
         ideal = update_ideal_point(ideal, vectors)
         save_ideal_point(ideal_path, ideal)
+        # ideal.update is per-scan and promotion-independent: the persisted z*
+        # stays rebuildable from the unified log even when nothing promoted.
+        # scanned_at marks each scan as its own occurrence, so a steady-state
+        # ideal point still lands one line per scan.
+        event = emit_domain_event(self.app_context, "ideal.update", {
+            **{key: ideal[key] for key in OBJECTIVES},
+            "scanned_at": now_iso(),
+        })
+        if not event["logged"]:
+            self.context.response.metadata["events_dropped"] = event["reason"]
 
         promotable = [candidate for candidate in candidates if candidate["promotable"]][:max_promotions]
 

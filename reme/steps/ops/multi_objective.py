@@ -14,7 +14,10 @@ night.
 """
 
 import json
+import os
 from pathlib import Path
+
+from ...utils import get_logger
 
 OBJECTIVES = ("rate", "solved", "breadth")
 
@@ -25,19 +28,68 @@ DEFAULT_WEIGHTS = {"rate": 0.4, "solved": 0.3, "breadth": 0.3}
 IDEAL_FLOOR = {"rate": 1.0, "solved": 1.0, "breadth": 1.0}
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write via tmp+rename so a crash mid-write cannot tear the file.
+
+    Readers only ever see either the previous complete file or the new
+    complete file — a half-written candidate stays in the ``.tmp`` sibling
+    and is never read (Apiary §4.1: durable state survives crashes).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
 def ideal_point_path(workspace: Path, metadata_dir: str) -> Path:
     """Workspace path of the persisted ideal point."""
     return Path(workspace) / metadata_dir / "ops_promotion" / "ideal_point.json"
 
 
+def _recover_ideal_point(path: Path) -> dict | None:
+    """Last ideal.update event when the file is corrupt; None when no events.
+
+    Coordinates are derived from the canonical :func:`ideal_point_path` layout
+    (workspace / metadata_dir / ops_promotion / ideal_point.json). A corrupt
+    file used to reset z* to the (1, 1, 1) floors silently — breaking the
+    monotonic never-shrinks contract; the event log carries the same values
+    the scan persisted, so the last one is authoritative.
+    """
+    from .connector import read_events  # deferred: keeps this module import-light
+    from .rebuild import rebuild_ideal_point  # deferred: rebuild imports this module
+
+    metadata_root = path.parent.parent
+    rebuilt = rebuild_ideal_point(read_events(metadata_root.parent, metadata_root.name)["events"])
+    logger = get_logger()
+    if rebuilt["state"] is None:
+        logger.warning(f"[ops_ideal_point] corrupt {path.name}; no ideal.update event available — falling back to floors")
+        return None
+    logger.warning(
+        f"[ops_ideal_point] corrupt {path.name}; recovered ideal point from event chain (seq={rebuilt['last_seq']})",
+    )
+    return rebuilt["state"]
+
+
 def load_ideal_point(path: Path) -> dict:
-    """Load the running ideal point, falling back to floors."""
+    """Load the running ideal point, falling back to floors.
+
+    A corrupt file (unparseable or non-object JSON) is recovered from the
+    ideal.update event chain first; floors apply only when the log holds no
+    such event either — the fallback stays identical to the old behavior but
+    is no longer silent.
+    """
     ideal = dict(IDEAL_FLOOR)
+    stored: dict | None = None
     if path.is_file():
         try:
-            stored = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            stored = {}
+            data = None
+        stored = data if isinstance(data, dict) else _recover_ideal_point(path)
+    if stored is not None:
         for key in OBJECTIVES:
             value = stored.get(key)
             if isinstance(value, (int, float)) and value > 0:
@@ -47,9 +99,8 @@ def load_ideal_point(path: Path) -> dict:
 
 def save_ideal_point(path: Path, ideal: dict) -> None:
     """Persist the ideal point so later runs inherit the best ever seen."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {key: float(ideal.get(key, IDEAL_FLOOR.get(key, 1.0))) for key in OBJECTIVES}
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def update_ideal_point(ideal: dict, vectors: list[dict]) -> dict:

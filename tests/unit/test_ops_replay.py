@@ -18,19 +18,24 @@ from reme.components import ApplicationContext
 from reme.components.file_store import BaseFileStore
 from reme.components.runtime_context import RuntimeContext
 from reme.steps.ops.evolution import (
+    OpsParetoReportStep,
     OpsPolicyEvolveStep,
     OpsReplayStep,
     default_candidate_grid,
     mutate_params,
     normalize_weights,
+    pareto_report,
 )
+from reme.steps.ops.pareto import non_dominated
 from reme.steps.ops.replay import (
     build_session_trees,
+    holdout_split,
     load_deployed_policy_file,
     policy_params,
     replay_once,
     replay_score,
     save_deployed_policy,
+    score_holdout,
 )
 
 
@@ -359,3 +364,278 @@ async def test_replay_step_threads_independent_only(tmp_path, monkeypatch):
     monkeypatch.setattr(evolution_module, "replay_score", recorder)
     await replay2(RuntimeContext(policies=[{"min_solved": 1, "name": "candidate"}]))
     assert seen_flags == [False]
+
+
+# ----- round 6: hard evidence floors, not searchable by dreaming -----
+
+
+def test_policy_params_floors_clamp_candidates():
+    clamped = policy_params(
+        {"min_solved": 1, "min_success_rate": 0.5},
+        min_solved_floor=5,
+        min_success_rate_floor=0.8,
+    )
+    assert clamped["min_solved"] == 5 and clamped["min_success_rate"] == 0.8
+    unclamped = policy_params({"min_solved": 1, "min_success_rate": 0.5})
+    assert unclamped["min_solved"] == 1 and unclamped["min_success_rate"] == 0.5  # no floors: identical
+    above = policy_params(
+        {"min_solved": 6, "min_success_rate": 0.9},
+        min_solved_floor=5,
+        min_success_rate_floor=0.8,
+    )
+    assert above["min_solved"] == 6 and above["min_success_rate"] == 0.9  # above-floor: untouched
+
+
+def test_mutate_params_respects_floors():
+    base = policy_params(
+        {"min_solved": 6, "min_success_rate": 0.85, "name": "incumbent"},
+        min_solved_floor=5,
+        min_success_rate_floor=0.8,
+    )
+    rng = random.Random(7)
+    for _ in range(60):
+        mutant = mutate_params(base, rng, min_solved_floor=5, min_success_rate_floor=0.8)
+        assert mutant["min_solved"] >= 5
+        assert mutant["min_success_rate"] >= 0.8
+
+
+@pytest.mark.asyncio
+async def test_replay_step_threads_floors_into_explicit_pool(tmp_path):
+    _seed_worlds(tmp_path, sessions=2)
+    ctx = ApplicationContext(workspace_dir=str(tmp_path))
+    replay = OpsReplayStep(
+        app_context=ctx,
+        file_store=_store(tmp_path),
+        min_solved_floor=5,
+        min_success_rate_floor=0.8,
+    )
+    await replay(RuntimeContext(policies=[{"name": "loose", "min_solved": 1, "min_success_rate": 0.5}]))
+    winner = replay.context["replay_winner"]
+    assert winner["params"]["min_solved"] == 5  # the dreamed 1 was clamped at pool normalization
+    assert winner["params"]["min_success_rate"] == 0.8
+
+
+# ----- round 7: world-grouped hold-out gate (temporal split) -----
+
+
+def _world(ts, path, outcome, session):
+    return [{"ts": ts, "path": path, "outcome": outcome, "session_id": session}]
+
+
+def test_holdout_split_is_temporal_grouped_and_deterministic():
+    trees = [
+        _world("t3", "c.md", "solved", "s3"),
+        _world("t1", "a.md", "solved", "s1"),
+        _world("t2", "b.md", "solved", "s2"),
+        _world("t4", "d.md", "solved", "s4"),
+        _world("t5", "e.md", "solved", "s5"),
+    ]
+    train, holdout = holdout_split(trees, 0.4)
+    assert [tree[0]["session_id"] for tree in holdout] == ["s4", "s5"]  # newest worlds held out
+    assert [tree[0]["session_id"] for tree in train] == ["s1", "s2", "s3"]
+    assert holdout_split(trees, 0.4) == (train, holdout)  # deterministic
+
+    train0, holdout0 = holdout_split(trees, 0.0)
+    assert holdout0 == [] and len(train0) == 5  # gate off: nothing held out
+    train_all, holdout_all = holdout_split(trees, 1.0)
+    assert train_all == [] and len(holdout_all) == 5  # degenerate: no training window left
+
+
+def test_score_holdout_active_flag_and_windows():
+    params = policy_params({"name": "golden", "min_solved": 1})
+    trees = [_world("t1", "a.md", "solved", "s1"), _world("t2", "b.md", "solved", "s2")]
+    off = score_holdout(trees, params, frac=0.0)
+    assert off["active"] is False and off["holdout_worlds"] == 0
+    degenerate = score_holdout(trees, params, frac=1.0)
+    assert degenerate["active"] is False and degenerate["train_worlds"] == 0
+    active = score_holdout(trees, params, frac=0.5)
+    assert active["active"] is True
+    assert active["train_worlds"] == 1 and active["holdout_worlds"] == 1
+    assert isinstance(active["holdout_score"], float)
+
+
+def _fake_replay_score(table):
+    def fake(trees, params, **kwargs):
+        window = "holdout" if len(trees) == 2 else "full"  # 4 worlds, frac 0.5 -> 2/2
+        return {
+            "score": table.get((str(params.get("name")), window), 0.0),
+            "hypervolume": 0.0,
+            "false_rate": 0.0,
+            "frontier": [],
+            "counts": {},
+        }
+    return fake
+
+
+def _holdout_step(tmp_path, monkeypatch, table, **kwargs):
+    import reme.steps.ops.evolution as evolution_module
+    import reme.steps.ops.replay as replay_module
+
+    monkeypatch.setattr(evolution_module, "replay_score", _fake_replay_score(table))
+    monkeypatch.setattr(replay_module, "replay_score", _fake_replay_score(table))
+    ctx = ApplicationContext(workspace_dir=str(tmp_path))
+    return OpsReplayStep(app_context=ctx, file_store=_store(tmp_path), **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_holdout_gate_blocks_train_high_holdout_low_candidate(tmp_path, monkeypatch):
+    _seed_worlds(tmp_path, sessions=2)
+    save_deployed_policy(tmp_path, "metadata", {
+        "params": {"name": "champion", "min_solved": 2},
+        "replay_score": 0.5,
+        "policy_version": 1,
+    })
+    replay = _holdout_step(
+        tmp_path, monkeypatch,
+        {("loose", "full"): 0.9, ("loose", "holdout"): 0.1, ("champion", "full"): 0.5, ("champion", "holdout"): 0.5},
+        holdout_frac=0.5,
+    )
+    await replay(RuntimeContext(policies=[{"name": "loose", "min_solved": 1}]))
+    entry = replay.context.response.metadata["replay"]["rounds"][0]
+    assert entry["redeployed"] is False  # full 0.9 > 0.5 but holdout 0.1 < 0.5: blocked
+    assert entry["holdout"] == {
+        "frac": 0.5, "train_worlds": 2, "holdout_worlds": 2,
+        "winner_validated": 0.1, "deployed_validated": 0.5, "gate_passed": False,
+    }
+    assert replay.context["replay_winner"]["name"] == "champion"  # incumbent kept
+    assert replay.context["replay_redeploy"] is False
+
+
+@pytest.mark.asyncio
+async def test_holdout_gate_passes_generalizing_candidate(tmp_path, monkeypatch):
+    _seed_worlds(tmp_path, sessions=2)
+    save_deployed_policy(tmp_path, "metadata", {
+        "params": {"name": "champion", "min_solved": 2},
+        "replay_score": 0.5,
+        "policy_version": 1,
+    })
+    replay = _holdout_step(
+        tmp_path, monkeypatch,
+        {("loose", "full"): 0.9, ("loose", "holdout"): 0.6, ("champion", "full"): 0.5, ("champion", "holdout"): 0.5},
+        holdout_frac=0.5,
+    )
+    await replay(RuntimeContext(policies=[{"name": "loose", "min_solved": 1}]))
+    entry = replay.context.response.metadata["replay"]["rounds"][0]
+    assert entry["redeployed"] is True  # full win AND holdout 0.6 >= 0.5: generalizes
+    assert entry["holdout"]["gate_passed"] is True
+    assert replay.context["replay_winner"]["validated_score"] == 0.6
+
+    evolve = OpsPolicyEvolveStep(app_context=ApplicationContext(workspace_dir=str(tmp_path)), file_store=_store(tmp_path))
+    await evolve(RuntimeContext(
+        replay_winner=replay.context["replay_winner"],
+        replay_redeploy=replay.context["replay_redeploy"],
+    ))
+    record = load_deployed_policy_file(tmp_path, "metadata")
+    assert record["validated_score"] == 0.6  # gate provenance travels into the deployed record
+    assert record["policy_version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_holdout_frac_zero_keeps_full_history_decision(tmp_path, monkeypatch):
+    _seed_worlds(tmp_path, sessions=2)
+    save_deployed_policy(tmp_path, "metadata", {
+        "params": {"name": "champion", "min_solved": 2},
+        "replay_score": 0.5,
+        "policy_version": 1,
+    })
+    # The same overfit table as the blocked case — but frac 0 disables the
+    # gate, so the full-history decision applies untouched (byte-compat).
+    replay = _holdout_step(
+        tmp_path, monkeypatch,
+        {("loose", "full"): 0.9, ("loose", "holdout"): 0.1, ("champion", "full"): 0.5, ("champion", "holdout"): 0.5},
+    )
+    await replay(RuntimeContext(policies=[{"name": "loose", "min_solved": 1}]))
+    entry = replay.context.response.metadata["replay"]["rounds"][0]
+    assert entry["redeployed"] is True
+    assert entry["holdout"] is None  # gate off: field present but empty
+    assert replay.context["replay_redeploy"] is True
+
+
+# ----- round 9: shared Pareto navigation + cross-generation report -----
+
+
+def test_non_dominated_maximize_minimize_and_tie_order():
+    items = [
+        {"name": "a", "quality": 3, "cost": 2},
+        {"name": "b", "quality": 2, "cost": 2},   # dominated by a (same cost, lower quality)
+        {"name": "c", "quality": 3, "cost": 2},   # equal to a: ties all stay
+        {"name": "d", "quality": 1, "cost": 1},   # cheaper: non-dominated despite lower quality
+        {"name": "e", "quality": 4, "cost": 5},   # higher quality but higher cost: neither side clean
+    ]
+    # e has quality 4 > 3 but cost 5 > 2: neither side clean -> non-dominated
+    front = non_dominated(items, maximize_keys=("quality",), minimize_keys=("cost",), tie_keys=("cost", "-quality", "name"))
+    assert [item["name"] for item in front] == ["d", "a", "c", "e"]
+    assert non_dominated([], maximize_keys=("quality",)) == []
+
+
+def test_dominance_call_sites_share_one_definition():
+    import reme.steps.ops.evolution as evolution_module
+    import reme.steps.ops.ranking_calib as ranking_calib_module
+    import reme.steps.ops.replay as replay_module
+    from reme.steps.ops import pareto
+
+    # All three call sites reference the single definition in pareto.py.
+    assert ranking_calib_module.non_dominated is pareto.non_dominated
+    assert replay_module.non_dominated is pareto.non_dominated
+    assert evolution_module.non_dominated is pareto.non_dominated
+
+
+def test_pareto_report_front_and_hypervolume_series():
+    entries = [
+        {"round": 1, "winner_objectives": {"rate": 0.4, "solved": 0.3, "breadth": 0.3}, "winner_hypervolume": 0.2},
+        {"round": 2, "winner_objectives": {"rate": 0.5, "solved": 0.25, "breadth": 0.25}, "winner_hypervolume": 0.4},
+        {"round": 3, "winner_objectives": {"rate": 0.45, "solved": 0.25, "breadth": 0.25}, "winner_hypervolume": 0.4},
+        {"round": 4, "winner_objectives": {"rate": 0.3, "solved": 0.35, "breadth": 0.35}, "winner_hypervolume": 0.5},
+        {"ts": "legacy-line-without-objectives"},  # pre-round-9 log line: series only
+    ]
+    report = pareto_report(entries)
+    assert report["generations"] == 5
+    assert [point["round"] for point in report["front"]] == [1, 2, 4]  # round 3 is dominated by round 2
+    assert report["hypervolume_series"] == [
+        {"round": 1, "hypervolume": 0.2},
+        {"round": 2, "hypervolume": 0.4},
+        {"round": 3, "hypervolume": 0.4},
+        {"round": 4, "hypervolume": 0.5},
+        {"round": None, "hypervolume": None},
+    ]
+    assert pareto_report(entries) == report  # idempotent
+
+
+def test_pareto_report_empty_log():
+    assert pareto_report([]) == {"generations": 0, "front": [], "hypervolume_series": []}
+
+
+@pytest.mark.asyncio
+async def test_pareto_report_step_writes_idempotent_chart(tmp_path):
+    log = tmp_path / "metadata" / "ops_policy" / "evolution_log.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join([
+        json.dumps({"round": 1, "winner_objectives": {"rate": 0.4, "solved": 0.3, "breadth": 0.3}, "winner_hypervolume": 0.2}),
+        "{broken line",
+        json.dumps({"round": 2, "winner_objectives": {"rate": 0.5, "solved": 0.25, "breadth": 0.25}, "winner_hypervolume": 0.4}),
+        json.dumps({"round": 3, "winner_objectives": {"rate": 0.45, "solved": 0.25, "breadth": 0.25}, "winner_hypervolume": 0.4}),
+    ]) + "\n", encoding="utf-8")
+
+    step = OpsParetoReportStep(app_context=ApplicationContext(workspace_dir=str(tmp_path)), file_store=_store(tmp_path))
+    response = await step(RuntimeContext())
+    meta = response.metadata["pareto"]
+    assert meta["generations"] == 3  # corrupt line skipped
+    assert [point["round"] for point in meta["front"]] == [1, 2]  # round 3 dominated by round 2
+    assert meta["path"] == "metadata/ops_policy/pareto_report.json"
+
+    first = (tmp_path / "metadata" / "ops_policy" / "pareto_report.json").read_text(encoding="utf-8")
+    second = OpsParetoReportStep(app_context=ApplicationContext(workspace_dir=str(tmp_path)), file_store=_store(tmp_path))
+    await second(RuntimeContext())
+    assert (tmp_path / "metadata" / "ops_policy" / "pareto_report.json").read_text(encoding="utf-8") == first  # idempotent
+
+
+@pytest.mark.asyncio
+async def test_replay_log_entries_carry_winner_objective_vector(tmp_path):
+    _seed_worlds(tmp_path, sessions=2)
+    ctx = ApplicationContext(workspace_dir=str(tmp_path))
+    replay = OpsReplayStep(app_context=ctx, file_store=_store(tmp_path))
+    await replay(RuntimeContext())
+    entry = replay.context.response.metadata["replay"]["rounds"][0]
+    assert set(entry["winner_objectives"]) == {"rate", "solved", "breadth"}
+    assert abs(sum(entry["winner_objectives"].values()) - 1.0) < 1e-6  # the normalized λ mix
+    assert "winner_counts" in entry and "winner_hypervolume" in entry

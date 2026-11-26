@@ -19,7 +19,10 @@ cheap offline policy evaluation.
 import json
 from pathlib import Path
 
-from .multi_objective import DEFAULT_WEIGHTS
+from ...utils import get_logger
+from .connector import read_events
+from .multi_objective import DEFAULT_WEIGHTS, atomic_write_text
+from .pareto import non_dominated
 from .usage import solved_session_key
 
 # Budget sweep: how lenient the score bar is during replay (Dream-RSI's rho).
@@ -55,10 +58,22 @@ def build_session_trees(records: list[dict]) -> list[list[dict]]:
     return trees
 
 
-def policy_params(policy: dict) -> dict:
-    """Normalize one policy candidate into replay parameters with defaults."""
+def policy_params(
+    policy: dict,
+    *,
+    min_solved_floor: int | None = None,
+    min_success_rate_floor: float | None = None,
+) -> dict:
+    """Normalize one policy candidate into replay parameters with defaults.
+
+    ``min_solved_floor`` / ``min_success_rate_floor`` are deployment-level
+    hard constraints (Harmony §6 Table 2 — constraints and searchable weights
+    are separate): a candidate below them is clamped up, so dreaming can only
+    search thresholds above the evidence floor it may never search away.
+    Without floors the output is identical to the historical shape.
+    """
     weights_in = policy.get("weights") if isinstance(policy.get("weights"), dict) else {}
-    return {
+    params = {
         "name": str(policy.get("name") or "candidate"),
         "min_solved": max(int(policy.get("min_solved", 1)), 1),
         "min_success_rate": float(policy.get("min_success_rate", 0.5)),
@@ -70,6 +85,11 @@ def policy_params(policy: dict) -> dict:
             "breadth": float(weights_in.get("breadth", DEFAULT_WEIGHTS["breadth"])),
         },
     }
+    if min_solved_floor is not None:
+        params["min_solved"] = max(params["min_solved"], int(min_solved_floor))
+    if min_success_rate_floor is not None:
+        params["min_success_rate"] = max(params["min_success_rate"], float(min_success_rate_floor))
+    return params
 
 
 def replay_once(trees: list[list[dict]], params: dict, *, independent_only: bool = False) -> dict:
@@ -192,20 +212,20 @@ def replay_score(
         counts = replay_once(trees, swept, independent_only=independent_only)
         counts_by_bar.append((bar, counts))
 
-    # Non-dominated quality-cost frontier: quality = reflex hits, cost = promotions.
-    points = []
-    for bar, counts in counts_by_bar:
-        points.append({"bar": bar, "cost": counts["promotions"], "quality": counts["reflex_hits"]})
-    frontier: list[dict] = []
-    for point in points:
-        dominated = any(
-            other["cost"] <= point["cost"] and other["quality"] >= point["quality"]
-            and (other["cost"] < point["cost"] or other["quality"] > point["quality"])
-            for other in points
-        )
-        if not dominated:
-            frontier.append(point)
-    frontier.sort(key=lambda p: p["cost"])
+    # Non-dominated quality-cost frontier: quality = reflex hits, cost =
+    # promotions. Round 9: the shared dominance definition (pareto.py), whose
+    # output is byte-identical to the inline logic it replaced (pinned by the
+    # round-5 golden fixtures).
+    points = [
+        {"bar": bar, "cost": counts["promotions"], "quality": counts["reflex_hits"]}
+        for bar, counts in counts_by_bar
+    ]
+    frontier = non_dominated(
+        points,
+        maximize_keys=("quality",),
+        minimize_keys=("cost",),
+        tie_keys=("cost",),
+    )
 
     max_cost = max((point["cost"] for point in points), default=0)
     max_quality = max((point["quality"] for point in points), default=0)
@@ -233,21 +253,84 @@ def replay_score(
     }
 
 
+def holdout_split(trees: list[list[dict]], frac: float) -> tuple[list[list[dict]], list[list[dict]]]:
+    """Temporal world-grouped split: train on the past, validate on the recent.
+
+    Worlds (session trees) order by their first event ts; the newest ``frac``
+    share becomes the hold-out set, the rest the training window. The split is
+    deterministic (stable sort, floored count) and group-level — one session
+    never straddles both sides, so no event a candidate is validated on leaks
+    into the evidence it was selected on.
+    """
+    ordered = sorted(trees, key=lambda tree: str(tree[0].get("ts") or "") if tree else "")
+    holdout_count = min(max(int(len(ordered) * max(float(frac or 0.0), 0.0)), 0), len(ordered))
+    split_at = len(ordered) - holdout_count
+    return ordered[:split_at], ordered[split_at:]
+
+
+def score_holdout(
+    trees: list[list[dict]],
+    params: dict,
+    *,
+    frac: float,
+    independent_only: bool = False,
+    parallelism_penalty: float = 0.1,
+) -> dict:
+    """One candidate's scores on the temporal train/hold-out windows.
+
+    Returns ``{"active", "train_worlds", "holdout_worlds", "train_score",
+    "holdout_score"}``. ``active`` is false when the gate is off (``frac`` 0)
+    or the split degenerates (either side empty) — callers then keep the
+    full-history decision untouched (zero behavior change).
+    """
+    train, holdout = holdout_split(trees, frac)
+    kwargs = {"independent_only": independent_only, "parallelism_penalty": parallelism_penalty}
+    train_result = replay_score(train, params, **kwargs) if train else None
+    holdout_result = replay_score(holdout, params, **kwargs) if holdout else None
+    return {
+        "active": bool(frac) and bool(train) and bool(holdout),
+        "train_worlds": len(train),
+        "holdout_worlds": len(holdout),
+        "train_score": train_result["score"] if train_result else None,
+        "holdout_score": holdout_result["score"] if holdout_result else None,
+    }
+
+
 def load_deployed_policy_file(workspace, metadata_dir: str) -> dict:
-    """Full policy record (params + replay score + provenance), or {}."""
+    """Full policy record (params + replay score + provenance), or {}.
+
+    A corrupt file no longer silently reads as "no policy" — that reset the
+    dreaming loop's ``deployed_score`` to -inf and let a worse policy take
+    over, silently breaking the never-regress guarantee (finding4). The
+    policy.deploy event payload carries the complete record, so the loader
+    recovers the last one from the unified event log; when the chain holds
+    nothing either, the old ``{}`` semantics apply — loudly, not silently.
+    """
     path = policy_path(workspace, metadata_dir)
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        data = None
+    if isinstance(data, dict):
+        return data
+
+    from .rebuild import rebuild_policy_chain  # deferred: rebuild imports this module
+
+    rebuilt = rebuild_policy_chain(read_events(workspace, metadata_dir)["events"])
+    logger = get_logger()
+    if rebuilt["state"] is not None:
+        logger.warning(
+            f"[ops_policy] corrupt {path.name}; recovered last deployed record from event chain (seq={rebuilt['last_seq']})",
+        )
+        return rebuilt["state"]
+    logger.warning(f"[ops_policy] corrupt {path.name}; no policy.deploy event available — treating as absent")
+    return {}
 
 
 def save_deployed_policy(workspace, metadata_dir: str, record: dict) -> Path:
-    """Persist the winning policy record atomically enough for a singleton."""
+    """Persist the winning policy record (tmp+rename: a crash cannot tear it)."""
     path = policy_path(workspace, metadata_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(record, ensure_ascii=False, indent=2))
     return path

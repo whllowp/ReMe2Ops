@@ -14,6 +14,9 @@ import json
 
 from ...components import R
 from ..base_step import BaseStep
+from .connector import emit_domain_event
+from .multi_objective import atomic_write_text
+from .pareto import non_dominated
 from .replay import (
     POLICY_VERSIONS,
     build_session_trees,
@@ -22,6 +25,7 @@ from .replay import (
     replay_score,
     save_deployed_policy,
     policy_path,
+    score_holdout,
 )
 from .usage import now_iso, read_usage_records, usage_file_path
 
@@ -104,14 +108,23 @@ def normalize_weights(raw: dict) -> dict:
     return {"rate": rate, "solved": solved, "breadth": breadth}
 
 
-def mutate_params(params: dict, rng, *, mutate_weights: bool = False) -> dict:
+def mutate_params(
+    params: dict,
+    rng,
+    *,
+    mutate_weights: bool = False,
+    min_solved_floor: int | None = None,
+    min_success_rate_floor: float | None = None,
+) -> dict:
     """One dreaming candidate: deterministic jitter around the incumbent.
 
     With ``mutate_weights`` on, the λ mix gets a multiplicative jitter followed
     by :func:`normalize_weights` (the sum stays exactly 1, so the Tchebycheff
     decomposition semantics are unchanged) and ``solved_cap`` gets a bounded
     jitter clamped to ``[1, 50]``. The rng draw sequence is fixed, so the same
-    seed always yields the same candidate.
+    seed always yields the same candidate. The evidence floors are hard
+    constraints (deployment-level, not genome entries): a jitter that lands
+    below them is clamped back up.
     """
     import copy
 
@@ -135,6 +148,10 @@ def mutate_params(params: dict, rng, *, mutate_weights: bool = False) -> dict:
                 min(max(float(candidate.get("solved_cap", 10)) + rng.uniform(-CAP_JITTER, CAP_JITTER), 1.0), 50.0),
                 4,
             )
+    if min_solved_floor is not None:
+        candidate["min_solved"] = max(int(candidate.get("min_solved", 1)), int(min_solved_floor))
+    if min_success_rate_floor is not None:
+        candidate["min_success_rate"] = max(float(candidate.get("min_success_rate", 0.5)), float(min_success_rate_floor))
     return candidate
 
 
@@ -146,7 +163,12 @@ class OpsReplayStep(BaseStep):
     each round mutates candidates around the incumbent (round-seeded RNG, so
     runs are reproducible), replays, and tracks the round winner. Scores never
     regress — the deployed policy stays in every pool — and a per-round curve
-    lands in ``metadata/ops_policy/evolution_log.jsonl``.
+    lands in ``metadata/ops_policy/evolution_log.jsonl``. The
+    ``min_solved_floor`` / ``min_success_rate_floor`` kwargs are hard
+    constraints the genome cannot search below (clamped into every candidate,
+    deployment-level like ``independent_only``). With ``holdout_frac`` > 0 the
+    redeploy decision additionally requires the winner to hold on the newest
+    world share (temporal hold-out gate); 0 keeps the full-history decision.
     """
 
     async def execute(self):
@@ -175,12 +197,31 @@ class OpsReplayStep(BaseStep):
         # the counting basis the scan actually applies, or the deployed
         # policy targets a semantics it will never see again.
         independent_only = bool(self.kwargs.get("independent_only", False))
+        # Hard evidence floors follow the live scan the same way (deployment
+        # semantics stay out of the genome): dreaming evaluates and mutates
+        # only above the floor the scan enforces anyway.
+        floors = {
+            "min_solved_floor": self.kwargs.get("min_solved_floor"),
+            "min_success_rate_floor": self.kwargs.get("min_success_rate_floor"),
+        }
+        # Hold-out gate (Harmony Appendix K — overfit guard, paired
+        # perturbation for the generalization gap): a candidate that beats the
+        # incumbent on the full history must ALSO hold on the newest
+        # ``holdout_frac`` share of worlds (temporal split) before it may
+        # redeploy. 0 disables the gate — the full-history decision alone.
+        holdout_frac = max(float(self.kwargs.get("holdout_frac") or 0.0), 0.0)
 
         log_path = workspace / metadata_dir / "ops_policy" / "evolution_log.jsonl"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         deployed = load_deployed_policy_file(workspace, metadata_dir)
         deployed_score = float(deployed.get("replay_score") or float("-inf"))
         incumbent = deployed.get("params") or {"name": "seed"}
+        deployed_holdout = score_holdout(
+            trees,
+            policy_params(incumbent, **floors),
+            frac=holdout_frac,
+            independent_only=independent_only,
+        )
         round_curve: list[dict] = []
         overall_best: dict | None = None
 
@@ -188,22 +229,49 @@ class OpsReplayStep(BaseStep):
             for round_index in range(1, rounds + 1):
                 rng = random.Random(round_index * 7919)
                 if explicit and round_index == 1:
-                    pool = [policy_params(item) for item in raw]
+                    pool = [policy_params(item, **floors) for item in raw]
                 else:
                     base = (overall_best or {}).get("params") or incumbent
-                    pool = [policy_params(dict(base, name="incumbent"))]
-                    pool.extend(mutate_params(base, rng, mutate_weights=mutate_weights) for _ in range(max(POLICY_VERSIONS - 1, 1)))
+                    pool = [policy_params(dict(base, name="incumbent"), **floors)]
+                    pool.extend(
+                        mutate_params(base, rng, mutate_weights=mutate_weights, **floors)
+                        for _ in range(max(POLICY_VERSIONS - 1, 1))
+                    )
 
                 ranking = []
                 for params in pool:
-                    normalized = policy_params(params)
+                    normalized = policy_params(params, **floors)
                     result = replay_score(trees, normalized, independent_only=independent_only)
                     ranking.append({"name": normalized["name"], "params": normalized, **result})
                 ranking.sort(key=lambda item: item["score"], reverse=True)
                 winner = ranking[0]
-                if winner["score"] > deployed_score:
+                # Generalization gate: a full-history win counts only if the
+                # candidate also holds on the newest (hold-out) worlds.
+                gate_ok = True
+                holdout_entry = None
+                if deployed_holdout["active"]:
+                    winner_holdout = score_holdout(
+                        trees,
+                        winner["params"],
+                        frac=holdout_frac,
+                        independent_only=independent_only,
+                    )
+                    gate_ok = winner_holdout["holdout_score"] >= deployed_holdout["holdout_score"]
+                    holdout_entry = {
+                        "frac": holdout_frac,
+                        "train_worlds": deployed_holdout["train_worlds"],
+                        "holdout_worlds": deployed_holdout["holdout_worlds"],
+                        "winner_validated": round(winner_holdout["holdout_score"], 4),
+                        "deployed_validated": round(deployed_holdout["holdout_score"], 4),
+                        "gate_passed": gate_ok,
+                    }
+                if winner["score"] > deployed_score and gate_ok:
                     deployed_score = winner["score"]
-                    overall_best = winner
+                    if holdout_entry is not None:
+                        deployed_holdout = {**deployed_holdout, "holdout_score": holdout_entry["winner_validated"]}
+                        overall_best = {**winner, "validated_score": holdout_entry["winner_validated"]}
+                    else:
+                        overall_best = winner
                     redeployed = True
                 else:
                     redeployed = False
@@ -214,6 +282,13 @@ class OpsReplayStep(BaseStep):
                     "best_score": winner["score"],
                     "deployed_score": round(deployed_score, 4),
                     "redeployed": redeployed,
+                    "holdout": holdout_entry,
+                    # Round 9 objective-space navigation: the winner's λ mix
+                    # (rate/solved/breadth) plus its replay counts/hypervolume,
+                    # so pareto_report can plot generations without re-scoring.
+                    "winner_objectives": dict(winner["params"].get("weights") or {}),
+                    "winner_counts": winner.get("counts") or {},
+                    "winner_hypervolume": winner.get("hypervolume"),
                     "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                 }
                 round_curve.append(entry)
@@ -274,7 +349,17 @@ class OpsPolicyEvolveStep(BaseStep):
             "deployed_at": now_iso(),
             "policy_version": int(previous.get("policy_version") or 0) + 1,
         }
+        if winner.get("validated_score") is not None:
+            record["validated_score"] = winner["validated_score"]  # hold-out gate provenance
         path = save_deployed_policy(workspace, metadata_dir, record)
+        # The full deployed record rides the unified log: policy history is
+        # rebuildable from events.jsonl without reading policy.json versions.
+        event = emit_domain_event(self.app_context, "policy.deploy", {
+            "path": path.relative_to(workspace).as_posix(),
+            "policy": record,
+        })
+        if not event["logged"]:
+            self.context.response.metadata["events_dropped"] = event["reason"]
         self.context.response.answer = (
             f"Deployed policy '{winner['params']['name']}' v{record['policy_version']} "
             f"(replay score {winner['score']})"
@@ -282,5 +367,82 @@ class OpsPolicyEvolveStep(BaseStep):
         self.context.response.metadata["policy"] = {
             "path": path.relative_to(workspace).as_posix(),
             **record,
+        }
+        return self.context.response
+
+
+def pareto_report(entries: list[dict]) -> dict:
+    """Cross-generation Pareto front + per-generation hypervolume series.
+
+    ``entries`` are evolution_log winner records. The front navigates the
+    winner objective vectors — the λ mix rate/solved/breadth, all maximized:
+    a mix that pushes one objective harder than every other generation is
+    non-dominated even at another's expense. The series is each generation's
+    winner hypervolume in generation order. Deterministic, idempotent,
+    legacy entries without the objective fields contribute no front point.
+    """
+    points = [
+        {"round": entry.get("round"), **(entry.get("winner_objectives") or {})}
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("winner_objectives")
+    ]
+    front = non_dominated(
+        points,
+        maximize_keys=("rate", "solved", "breadth"),
+        tie_keys=("round",),
+    )
+    series = [
+        {"round": entry.get("round"), "hypervolume": entry.get("winner_hypervolume")}
+        for entry in entries
+        if isinstance(entry, dict)
+    ]
+    return {"generations": len(entries), "front": front, "hypervolume_series": series}
+
+
+def evolution_log_entries(log_path) -> list[dict]:
+    """Parse the evolution log; corrupt lines are skipped, never fatal."""
+    entries: list[dict] = []
+    try:
+        raw = log_path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return entries
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+@R.register("ops_pareto_report_step")
+class OpsParetoReportStep(BaseStep):
+    """Cross-generation Pareto report over the evolution log (read-only chart).
+
+    Replays ``metadata/ops_policy/evolution_log.jsonl`` winners into the
+    objective-space front plus the per-generation hypervolume series, and
+    lands both in ``metadata/ops_policy/pareto_report.json`` (idempotent
+    rebuild — same log, same bytes). Shared Response contract: only
+    ``metadata["pareto"]`` is written.
+    """
+
+    async def execute(self):
+        assert self.context is not None
+        workspace = self.file_store.workspace_path
+        metadata_dir = str(self.config_value("metadata_dir"))
+        log_path = workspace / metadata_dir / "ops_policy" / "evolution_log.jsonl"
+        entries = evolution_log_entries(log_path)
+        report = pareto_report(entries)
+        report_path = workspace / metadata_dir / "ops_policy" / "pareto_report.json"
+        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        self.context.response.metadata["pareto"] = {
+            "path": report_path.relative_to(workspace).as_posix(),
+            "generations": report["generations"],
+            "front": report["front"],
+            "hypervolume_series": report["hypervolume_series"],
         }
         return self.context.response

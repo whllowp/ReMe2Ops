@@ -8,6 +8,7 @@ and syncs compose cleanly across devices. Failures degrade to a no-op report.
 
 import asyncio
 import json
+import re
 
 import frontmatter
 
@@ -17,9 +18,36 @@ from ..evolve._evolve import agent_reply_result_text
 from ..evolve.dream.utils import llm_available, parse_structured_reply
 from .usage import now_iso
 
+_WHITESPACE = re.compile(r"\s+")
 
-def parse_audit_reply(text: str, known_paths: set[str]) -> list[dict]:
-    """Validate the auditor reply into scope moves; unknown paths are dropped."""
+
+def verify_quote(quote: str, text: str, min_chars: int = 24) -> bool:
+    """Whitespace-normalized verbatim containment (Harmony §4 evidence gate).
+
+    The quote must be at least ``min_chars`` long after normalization (every
+    whitespace run collapses to one space, then trimmed) and must appear in
+    ``text`` under the same normalization — a citation that merely reflows
+    line breaks or runs of spaces passes, while an invented or paraphrased
+    one does not. Pure function, no LLM involved.
+    """
+    normalized = _WHITESPACE.sub(" ", str(quote or "")).strip()
+    if len(normalized) < max(int(min_chars), 1):
+        return False
+    haystack = _WHITESPACE.sub(" ", str(text or ""))
+    return normalized in haystack
+
+
+def parse_audit_reply(text: str, known_paths: set[str], bodies: dict[str, str] | None = None) -> list[dict]:
+    """Validate the auditor reply into scope moves; unknown paths are dropped.
+
+    With ``bodies`` (path -> SOP body text) the evidence-integrity gate is
+    active: a move's reason must cite the SOP it moves — a >= 24-character
+    whitespace-normalized verbatim span of the body (:func:`verify_quote`).
+    An invented rationale cannot authorize a scope change, so the move is
+    downgraded to ``keep`` and flagged ``evidence_verified: False`` (the step
+    surfaces those in ``metadata["generalize"]["unverified_evidence"]``).
+    Without ``bodies`` the output is byte-identical to the historical shape.
+    """
     data = parse_structured_reply(text, strict=True)
     raw_moves = data.get("moves") if isinstance(data, dict) else None
     if not isinstance(raw_moves, list):
@@ -42,7 +70,12 @@ def parse_audit_reply(text: str, known_paths: set[str]) -> list[dict]:
             if not device:
                 continue
             scope = f"device:{device}"
-        moves.append({"path": path, "action": action, "scope": scope, "reason": str(item.get("reason") or "")})
+        reason = str(item.get("reason") or "")
+        move = {"path": path, "action": action, "scope": scope, "reason": reason}
+        if bodies is not None and action in {"promote", "demote"}:
+            if not verify_quote(reason, str(bodies.get(path) or "")):
+                move = {**move, "action": "keep", "evidence_verified": False}
+        moves.append(move)
     return moves
 
 
@@ -93,7 +126,8 @@ class OpsGeneralizeStep(BaseStep):
                 self.agent_wrapper.reply(user_message, system_prompt=system_prompt),
                 timeout=audit_timeout,
             )
-            moves = parse_audit_reply(agent_reply_result_text(result), known)
+            quote_bodies = {rel: str(entry.get("body") or "") for rel, entry in bodies.items()}
+            moves = parse_audit_reply(agent_reply_result_text(result), known, bodies=quote_bodies)
         except Exception as exc:  # noqa: BLE001 - audit failure degrades to a report
             self.context.response.metadata["generalize"] = {
                 "audited": len(known),
@@ -104,9 +138,12 @@ class OpsGeneralizeStep(BaseStep):
             return self.context.response
 
         applied: list[dict] = []
+        unverified: list[dict] = []
         for move in moves:
             if move["action"] == "keep":
                 applied.append({**move, "applied": False, "reason": move["reason"] or "no change"})
+                if move.get("evidence_verified") is False:
+                    unverified.append({"path": move["path"], "reason": move["reason"]})
                 continue
             await self.run_job("frontmatter_update", path=move["path"],
                                metadata={"scope": move["scope"], "scope_audited_at": now_iso()})
@@ -116,5 +153,9 @@ class OpsGeneralizeStep(BaseStep):
         self.context.response.answer = (
             f"Generalize audit: {len(known)} SOP(s) audited, {len(moved)} scope move(s) applied"
         )
-        self.context.response.metadata["generalize"] = {"audited": len(known), "moves": applied}
+        self.context.response.metadata["generalize"] = {
+            "audited": len(known),
+            "moves": applied,
+            "unverified_evidence": unverified,
+        }
         return self.context.response

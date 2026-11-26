@@ -4,8 +4,16 @@ The cloud instance stays a normal ReMe HTTP service; this module turns it into
 a connector by subclassing the HTTP service and adding:
 
 - ``WS /ops/connector`` — a persistent session: the client says ``hello``, the
-  cloud answers ``welcome``, then the cloud pushes ``muscle.updated`` events
-  the moment promotion happens, and accepts ``usage.delta`` records any time.
+  cloud answers ``welcome`` (carrying the ledger head ``latest_seq`` /
+  ``latest_event_id``), then the cloud pushes ``muscle.updated`` events (each
+  stamped with its ledger ``seq``) the moment promotion happens, and accepts
+  ``usage.delta`` records any time.
+- reconnect catch-up (Apiary §4.1 — recovery from the record): a client
+  holding a cursor sends ``replay{since_seq}`` and gets ONE ``replay.batch``
+  frame of the broadcast frames after that seq, in order; a cursor ahead of
+  the ledger (cleared log / foreign cursor) gets ``replay.reset`` — the
+  client then full-syncs over HTTP and re-baselines. Full-sync-on-welcome
+  stays as the second layer for cursor-less clients.
 - ``GET /ops/devices`` — presence: which clients are connected right now.
 
 Disconnection is a normal state, not an error: offline clients catch up on
@@ -25,11 +33,20 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from ...components.service.http_service import HttpService
 from ...components import R
+from ...utils import get_logger
 
 if TYPE_CHECKING:
     from ...application import Application
 
 PROTOCOL_VERSION = 1
+
+# Event log schema (Apiary §4.1: the durable log must survive crashes *and*
+# version skew). v1 = every appended line carries ``schema_version`` plus a
+# monotonic ``seq`` (append-time max+1) — the seq is the cursor coordinate for
+# interval replay, instead of scanning event_ids linearly. Lines written
+# before v1 (no ``schema_version``) are v0 and are migrated on read by
+# :func:`migrate_event`.
+EVENT_SCHEMA_VERSION = 1
 
 
 def event_id(payload: dict) -> str:
@@ -43,14 +60,22 @@ class EventLedger:
 
     Every delivered frame is appended to ``metadata/ops_events/events.jsonl``
     (the operational log IS the data — Apiary); ``seen`` backs the usage.delta
-    dedup so a retried frame is acked but not double-ingested.
+    dedup so a retried frame is acked but not double-ingested. Domain events
+    (``record_event``) extend the same idempotency to the ops domain layer
+    with their own seen-set, so a retried ``emit_domain_event`` appends
+    nothing and domain ids never alias the usage.delta dedup.
     """
 
     def __init__(self, workspace, metadata_dir: str):
-        self.dir = Path(workspace) / metadata_dir / "ops_events"
+        self.workspace = Path(workspace)
+        self.metadata_dir = str(metadata_dir)
+        self.dir = self.workspace / metadata_dir / "ops_events"
         self.log_path = self.dir / "events.jsonl"
         self.seen_path = self.dir / "seen_ids.json"
+        self.seen_events_path = self.dir / "seen_domain_ids.json"
         self._seen: set[str] | None = None
+        self._seen_events: set[str] | None = None
+        self._next_seq_cache: int | None = None
 
     def _load_seen(self) -> set[str]:
         if self._seen is None:
@@ -61,19 +86,116 @@ class EventLedger:
             self._seen = {str(item) for item in data} if isinstance(data, list) else set()
         return self._seen
 
+    def _load_event_seen(self) -> set[str]:
+        if self._seen_events is None:
+            try:
+                data = json.loads(self.seen_events_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                data = []
+            self._seen_events = {str(item) for item in data} if isinstance(data, list) else set()
+        return self._seen_events
+
     def is_duplicate(self, identifier: str) -> bool:
         return identifier in self._load_seen()
 
-    def record(self, identifier: str, payload: dict) -> None:
-        """Log the frame and remember its id; capped seen-set avoids unbounded growth."""
+    def is_event_duplicate(self, identifier: str) -> bool:
+        return identifier in self._load_event_seen()
+
+    def read_frames(self) -> list[dict]:
+        """All ledger frames (v0 migrated), corrupt lines skipped, file order."""
+        return read_events(self.workspace, self.metadata_dir)["events"]
+
+    def latest_frame(self) -> dict | None:
+        """Highest-seq frame — the welcome cursor hint; None when empty."""
+        return max(self.read_frames(), key=lambda frame: frame.get("seq") or 0, default=None)
+
+    def _scan_seq_state(self) -> tuple[int, int]:
+        """(max stored seq, parseable entry count) of the log, for next-seq."""
+        try:
+            raw_lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError):
+            return 0, 0
+        max_seq = 0
+        entries = 0
+        for line in raw_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            entries += 1
+            if isinstance(entry, dict):
+                seq = entry.get("seq")
+                if isinstance(seq, int) and not isinstance(seq, bool) and seq > max_seq:
+                    max_seq = seq
+        return max_seq, entries
+
+    def _next_seq(self) -> int:
+        """Next append seq: max+1 over stored seqs *and* v0 virtual seqs.
+
+        ``read_events`` grants pre-versioning (v0) lines virtual file-line-order
+        seqs, so a legacy log of N entries already occupies seqs 1..N on read;
+        appends must continue beyond that virtual max or the log would stop
+        being monotonic for cursor replay (round-4 coordinate).
+        """
+        if self._next_seq_cache is None:
+            max_seq, entries = self._scan_seq_state()
+            self._next_seq_cache = max(max_seq, entries) + 1
+        value = self._next_seq_cache
+        self._next_seq_cache = value + 1
+        return value
+
+    def record(self, identifier: str, payload: dict) -> int:
+        """Log the frame and remember its id; returns the assigned seq.
+
+        The seq rides the wire (broadcast re-attaches it) so clients advance
+        their replay cursor on live pushes, not only on reconnect batches.
+        """
         seen = self._load_seen()
         seen.add(identifier)
         if len(seen) > 4096:
             self._seen = set(sorted(seen)[-2048:])
         self.dir.mkdir(parents=True, exist_ok=True)
         self.seen_path.write_text(json.dumps(sorted(self._seen), ensure_ascii=False), encoding="utf-8")
+        seq = self._next_seq()
         with self.log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"event_id": identifier, "ts": now_iso(), **payload}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({
+                "event_id": identifier,
+                "ts": now_iso(),
+                "schema_version": EVENT_SCHEMA_VERSION,
+                "seq": seq,
+                **payload,
+            }, ensure_ascii=False) + "\n")
+        return seq
+
+    def record_event(self, identifier: str, payload: dict) -> int:
+        """Log one domain event exactly once; returns the seq (new event) or -1 (duplicate).
+
+        First sight appends ``{"event_id", "ts", "schema_version", "seq",
+        "kind", ...payload}`` to the same ``events.jsonl``; a retried
+        identifier appends nothing (the domain layer inherits the frame-level
+        exactly-once semantics).
+        """
+        seen = self._load_event_seen()
+        if identifier in seen:
+            return -1
+        seen.add(identifier)
+        if len(seen) > 4096:
+            self._seen_events = set(sorted(seen)[-2048:])
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.seen_events_path.write_text(json.dumps(sorted(self._seen_events), ensure_ascii=False), encoding="utf-8")
+        seq = self._next_seq()
+        with self.log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "event_id": identifier,
+                "ts": now_iso(),
+                "schema_version": EVENT_SCHEMA_VERSION,
+                "seq": seq,
+                **payload,
+            }, ensure_ascii=False) + "\n")
+        return seq
 
 
 def now_iso() -> str:
@@ -151,12 +273,17 @@ class ConnectorRegistry:
         """Send one event to every live client; dead sockets are pruned.
 
         Each broadcast gets a deterministic ``event_id`` and is written to the
-        durable event ledger (Apiary: the operational log is the data).
+        durable event ledger (Apiary: the operational log is the data); the
+        ledger-assigned ``seq`` rides the wire so clients advance their replay
+        cursor on live pushes too.
         """
-        if self.event_ledger is not None and not payload.get("event_id"):
-            payload = {**payload, "event_id": event_id(payload)}
+        seq = None
         if self.event_ledger is not None:
-            self.event_ledger.record(str(payload.get("event_id")), {"kind": "broadcast", **payload})
+            if not payload.get("event_id"):
+                payload = {**payload, "event_id": event_id(payload)}
+            seq = self.event_ledger.record(str(payload.get("event_id")), {"kind": "broadcast", **payload})
+        if seq is not None:
+            payload = {**payload, "seq": seq}
         delivered = 0
         message = json.dumps(payload, ensure_ascii=False)
         async with self._lock:
@@ -182,6 +309,163 @@ def get_connector_registry(app_context) -> "ConnectorRegistry | None":
     if isinstance(service, OpsConnectorService):
         return service.connector_registry
     return None
+
+
+def get_service_event_ledger(app_context) -> "EventLedger | None":
+    """The process-local ledger when this instance hosts an ops_http connector.
+
+    ``None`` until the service finalized (or on a plain ``http`` backend) —
+    callers fall back to :func:`get_plain_event_ledger` so the unified log
+    never depends on the connector being attached.
+    """
+    if app_context is None:
+        return None
+    registry = get_connector_registry(app_context)
+    if registry is not None:
+        return registry.event_ledger
+    return None
+
+
+def get_plain_event_ledger(app_context) -> "EventLedger | None":
+    """Fallback ledger on the identical workspace path for plain http backends.
+
+    Dropping back to the plain ``http`` service removes the connector (module
+    header) but must not remove the ops event log: the fallback points at the
+    same ``metadata/ops_events/events.jsonl`` the service ledger uses, so the
+    two backends produce one continuous, replayable log per workspace.
+    ``None`` when no workspace is resolvable (nothing to write into).
+    """
+    if app_context is None:
+        return None
+    config = getattr(app_context, "app_config", None)
+    workspace = str(getattr(config, "workspace_dir", "") or "").strip()
+    metadata_dir = str(getattr(config, "metadata_dir", "") or "metadata")
+    if not workspace:
+        return None
+    try:
+        return EventLedger(workspace, metadata_dir)
+    except OSError:
+        return None
+
+
+def emit_domain_event(app_context, kind: str, payload: dict) -> dict:
+    """Append one domain event to the unified ops event log; degrade loudly.
+
+    The operational log IS the data (Apiary §5): every domain mutation of the
+    ops loop — promote / ideal.update / demote / policy.deploy /
+    ranking.calibrate — lands in the same workspace events.jsonl whether the
+    process hosts the ops_http connector ledger or fell back to plain http.
+    Identity is the deterministic ``event_id`` of ``{kind, **payload}``, so a
+    retried emit appends nothing (exactly-once per occurrence; callers make
+    occurrences distinguishable by carrying their own ts/score fields).
+
+    Failure is a *loud* drop, never silent: when no ledger is reachable or the
+    write fails, a warning is logged and the returned status tells the caller
+    to annotate its response ``metadata["events_dropped"]``.
+
+    Returns ``{"logged": bool, "reason": str}`` (reason empty when logged).
+    """
+    logger = get_logger()
+    body = {"kind": str(kind or "").strip(), **(payload or {})}
+    identifier = event_id(body)
+    ledger = get_service_event_ledger(app_context) or get_plain_event_ledger(app_context)
+    if ledger is None:
+        logger.warning(f"[ops_event_log] dropped (no ledger/workspace): kind={kind} event_id={identifier}")
+        return {"logged": False, "reason": "no event ledger (workspace unavailable)"}
+    try:
+        ledger.record_event(identifier, body)
+    except Exception as exc:  # noqa: BLE001 - a log failure must never break the op itself
+        logger.warning(
+            f"[ops_event_log] dropped (ledger write failed): kind={kind} event_id={identifier}: "
+            f"{type(exc).__name__}: {exc}",
+        )
+        return {"logged": False, "reason": f"{type(exc).__name__}: {exc}"}
+    return {"logged": True, "reason": ""}
+
+
+def migrate_event(raw, seq: int) -> "dict | None":
+    """Normalize one logged frame to the current event schema; None = quarantine.
+
+    v0 frames (pre-versioning lines: no ``schema_version``) are stamped with
+    the current version and a file-line-order ``seq``, so round-1-era logs
+    migrate into v1 without a rewrite (read-time migration, append-only file).
+    v1 frames pass through — a hand-edited v1 line missing its ``seq`` is
+    filled the same way. Anything claiming a different ``schema_version``
+    returns ``None``: the reader quarantines it instead of crashing (Apiary
+    §4.1 — a forward-versioned writer must not blind the reader).
+    """
+    if not isinstance(raw, dict):
+        return None
+    version = raw.get("schema_version")
+    if version == EVENT_SCHEMA_VERSION and isinstance(raw.get("seq"), int) and not isinstance(raw.get("seq"), bool):
+        return raw
+    if version is not None and version != EVENT_SCHEMA_VERSION:
+        return None
+    # v0 (or v1 missing its seq): stamp the version and the line-order seq.
+    return {"schema_version": EVENT_SCHEMA_VERSION, "seq": seq, **raw}
+
+
+def read_events(workspace, metadata_dir: str = "metadata") -> dict:
+    """Parse the unified event log: ``{"events": [...], "quarantined": [...]}``.
+
+    The log is the rebuild source for downstream views and audits, so a torn
+    line (crash mid-append) is skipped as before, v0 frames are migrated to
+    the current schema (seq by file line order — the round-4 cursor
+    coordinate), and unknown-version frames land in ``quarantined`` while the
+    rest of the log is returned normally.
+    """
+    try:
+        raw_lines = EventLedger(workspace, metadata_dir).log_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return {"events": [], "quarantined": []}
+    events: list[dict] = []
+    quarantined: list = []
+    for line in raw_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        migrated = migrate_event(entry, len(events) + len(quarantined) + 1)
+        if migrated is None:
+            quarantined.append(entry)
+        else:
+            events.append(migrated)
+    return {"events": events, "quarantined": quarantined}
+
+
+def read_domain_events(workspace, metadata_dir: str = "metadata") -> list[dict]:
+    """Events-only view of :func:`read_events` (quarantined frames excluded)."""
+    return read_events(workspace, metadata_dir)["events"]
+
+
+def safe_seq(value) -> int:
+    """Best-effort non-negative int for protocol seq fields (0 for garbage)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def replay_events(frames: list[dict], since_seq: int) -> list[dict]:
+    """Broadcast-class frames after the cursor, in seq order — one batch.
+
+    Only live-push events (``kind: broadcast``, today always muscle.updated)
+    are replayed to clients; domain events (promote / ideal.update / ...) are
+    the cloud state log and never travel as pushes.
+    """
+    return sorted(
+        (
+            frame
+            for frame in frames
+            if frame.get("kind") == "broadcast"
+            and isinstance(frame.get("seq"), int)
+            and not isinstance(frame.get("seq"), bool)
+            and frame["seq"] > since_seq
+        ),
+        key=lambda frame: frame["seq"],
+    )
 
 
 async def broadcast_muscle_update(step, paths: list[str], *, reason: str = "promoted") -> None:
@@ -242,11 +526,14 @@ class OpsConnectorService(HttpService):
             return
         meta = {"capabilities": hello.get("capabilities") or [], "protocol": hello.get("protocol") or PROTOCOL_VERSION}
         connection = await self.connector_registry.register(websocket, device_id, meta)
+        head = self.event_ledger.latest_frame() if self.event_ledger is not None else None
         await websocket.send_text(json.dumps({
             "type": "welcome",
             "device_id": device_id,
             "protocol": PROTOCOL_VERSION,
             "hint": "reconcile now; muscle.updated events will follow",
+            "latest_seq": safe_seq((head or {}).get("seq")),
+            "latest_event_id": str((head or {}).get("event_id") or ""),
         }))
         try:
             while True:
@@ -262,6 +549,8 @@ class OpsConnectorService(HttpService):
                     await websocket.send_text(json.dumps({"type": "pong", "ts": now_iso()}))
                 elif mtype == "usage.delta":
                     await self._ingest_usage(app, websocket, device_id, message)
+                elif mtype == "replay":
+                    await self._replay_events(websocket, message)
                 elif mtype == "bye":
                     break
                 else:
@@ -273,6 +562,36 @@ class OpsConnectorService(HttpService):
             connection.meta.update(connection_meta)
         finally:
             await self.connector_registry.unregister(device_id, websocket)
+
+    async def _replay_events(self, websocket: WebSocket, message: dict) -> None:
+        """Answer one client ``replay{since_seq}`` with a single batch/reset frame.
+
+        The client cursor ``{seq, event_id}`` names its last processed event.
+        A ``since_seq`` ahead of the ledger (cursor restored from elsewhere,
+        or the log cleared) means the incremental window no longer exists:
+        ``replay.reset`` tells the client to full-sync over HTTP and
+        re-baseline on the returned head. Otherwise ONE ``replay.batch``
+        frame carries every broadcast-class frame after the cursor in seq
+        order — the client reconciles once at its end, never per event.
+        """
+        since_seq = safe_seq(message.get("since_seq"))
+        frames = self.event_ledger.read_frames() if self.event_ledger is not None else []
+        latest = max((frame.get("seq") or 0) for frame in frames) if frames else 0
+        if since_seq > latest:
+            head = max(frames, key=lambda frame: frame.get("seq") or 0, default=None)
+            await websocket.send_text(json.dumps({
+                "type": "replay.reset",
+                "reason": "cursor ahead of ledger",
+                "latest_seq": latest,
+                "latest_event_id": str((head or {}).get("event_id") or ""),
+            }, ensure_ascii=False))
+            return
+        await websocket.send_text(json.dumps({
+            "type": "replay.batch",
+            "since_seq": since_seq,
+            "latest_seq": latest,
+            "events": replay_events(frames, since_seq),
+        }, ensure_ascii=False))
 
     async def _ingest_usage(self, app, websocket: WebSocket, device_id: str, message: dict) -> None:
         """Run the usage ingest job in-process; fast-track judge follows inside it.

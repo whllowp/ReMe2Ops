@@ -32,6 +32,7 @@ from ...components import R
 from ..base_step import BaseStep
 from ..evolve._evolve import agent_reply_result_text
 from ..evolve.dream.utils import llm_available, parse_structured_reply, today
+from .generalize import verify_quote
 from .usage import now_iso, read_usage_records, usage_file_path
 
 # The single verified-status vocabulary for the whole learning loop: the audit
@@ -218,12 +219,21 @@ def flatten_session_answer(answer, *, max_chars: int = 4000) -> str:
     return text[: max(int(max_chars), 200)]
 
 
-def parse_audit_reply(text: str, known_paths: set[str]) -> list[dict]:
+def parse_audit_reply(text: str, known_paths: set[str], ground_truths: dict[str, str] | None = None) -> list[dict]:
     """Validate the auditor reply into verdicts; the vocabulary is closed.
 
     Only ``VERIFIED_STATUS_VALUES`` are accepted — legacy words such as
     ``verified`` are dropped rather than coerced, so the audit stamp, the
     promotion default, and the search weights can never drift apart.
+
+    With ``ground_truths`` (path -> evidence text, provided only for
+    transcript/query evidence branches) a conflict's correction must cite the
+    evidence verbatim (:func:`verify_quote`, >= 24 chars whitespace
+    normalized); an invented correction is downgraded to a bare conflict —
+    the stamp stands, the correction note is suppressed
+    (``evidence_verified: False``). Counter-only candidates are absent from
+    the mapping and exempt. Without ``ground_truths`` the output is
+    byte-identical to the historical shape.
     """
     data = parse_structured_reply(text, strict=True)
     raw = data.get("verdicts") if isinstance(data, dict) else None
@@ -239,7 +249,14 @@ def parse_audit_reply(text: str, known_paths: set[str]) -> list[dict]:
             continue
         if status not in VERIFIED_STATUS_VALUES:
             continue
-        verdicts.append({"path": path, "status": status, "correction": str(item.get("correction") or "")})
+        correction = str(item.get("correction") or "")
+        verdict = {"path": path, "status": status, "correction": correction}
+        if ground_truths is not None and status == STATUS_CONFLICT and correction:
+            ground = str(ground_truths.get(path) or "")
+            if ground and not verify_quote(correction, ground):
+                verdict["correction"] = ""
+                verdict["evidence_verified"] = False
+        verdicts.append(verdict)
     return verdicts
 
 
@@ -334,18 +351,26 @@ class OpsDreamAuditStep(BaseStep):
         evidence_refs = {path: describe_evidence(evidence[path]) for path in candidates}
 
         prompt_bodies = []
+        ground_truths: dict[str, str] = {}
         for path in candidates:
             pointer = evidence[path]
+            evidence_text = ""
             if pointer and pointer["kind"] == "session":
                 try:
                     session_response = await self.run_job("session_read", session_id=pointer["session_id"])
-                    ground_truth = flatten_session_answer(session_response.answer, max_chars=evidence_chars)
+                    evidence_text = flatten_session_answer(session_response.answer, max_chars=evidence_chars)
+                    ground_truth = evidence_text
                 except Exception as exc:  # noqa: BLE001 - missing transcript still audits on counters
                     ground_truth = f"(session read failed: {type(exc).__name__}: {exc})"
             elif pointer and pointer["kind"] == "query":
                 ground_truth = pointer["query"]
+                evidence_text = ground_truth
             else:
+                # Fixed placeholder, no quotable source: this branch is exempt
+                # from the citation gate (ground_truths stays empty for it).
                 ground_truth = "usage counters only (no transcript or query recorded)"
+            if evidence_text:
+                ground_truths[path] = evidence_text
             entry = ledger.get(path) if isinstance(ledger.get(path), dict) else {}
             prompt_bodies.append(
                 {
@@ -366,7 +391,7 @@ class OpsDreamAuditStep(BaseStep):
                 self.agent_wrapper.reply(user_message, system_prompt=system_prompt),
                 timeout=audit_timeout,
             )
-            verdicts = parse_audit_reply(agent_reply_result_text(result), set(candidates))
+            verdicts = parse_audit_reply(agent_reply_result_text(result), set(candidates), ground_truths=ground_truths)
         except Exception as exc:  # noqa: BLE001 - audit failure degrades to a report
             self.context.response.metadata["ops_audit"] = {
                 "audited": 0,
@@ -381,6 +406,10 @@ class OpsDreamAuditStep(BaseStep):
         conflicts: list[dict] = []
         for verdict in verdicts:
             path = verdict["path"]
+            if verdict.get("evidence_verified") is False:
+                # The conflict stamp stands; only the unquoted correction was
+                # suppressed (no verbatim citation of the evidence text).
+                self.logger.warning(f"[{self.name}] conflict correction for {path} suppressed (no verbatim citation)")
             entry = {
                 "status": verdict["status"],
                 "verified_at": now_iso(),

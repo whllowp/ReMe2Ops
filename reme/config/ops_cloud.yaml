@@ -13,6 +13,13 @@ extends: default
 # The connector service keeps every HTTP/MCP endpoint of the default http
 # service and adds WS /ops/connector + GET /ops/devices, so clients can
 # attach at any time and receive muscle.updated pushes in real time.
+#
+# Unified domain event log: promote / ideal.update / demote / policy.deploy /
+# ranking.calibrate land in metadata/ops_events/events.jsonl through the
+# connector's ledger below. Falling back to `backend: http` keeps the same
+# file (the plain-http fallback writes the identical workspace path); a
+# dropped event is never silent — it logs a warning and marks
+# metadata["events_dropped"] on the step response.
 service:
   backend: ops_http
 
@@ -146,6 +153,14 @@ jobs:
     cron: "0 4 * * *"
     steps:
       - backend: ops_promotion_scan_step
+        # Hard evidence floors (Harmony §6 Table 2 — constraints and
+        # searchable weights are separate): the dreamed policy's
+        # min_solved/min_success_rate are clamped up to these deployment
+        # floors, so grid candidates (min_solved 1 / rate 0.5) can never
+        # search the evidence floor away. Explicit min_solved /
+        # min_success_rate kwargs here would still outrank the floors.
+        min_solved_floor: 5
+        min_success_rate_floor: 0.8
         # min_solved/min_success_rate/score_threshold default to the deployed
         # replay policy (metadata/ops_policy/policy.json) when not set here.
         max_promotions_per_run: 3
@@ -190,10 +205,25 @@ jobs:
         # true below in ops_promotion_cron) — dreaming must tune thresholds on
         # the counting basis the scan actually applies.
         independent_only: true
+        # Same hard evidence floors as the live scan (deployment semantics
+        # stay out of the genome): dreaming evaluates and mutates only above
+        # the floor the scan enforces anyway.
+        min_solved_floor: 5
+        min_success_rate_floor: 0.8
+        # Hold-out gate (Harmony Appendix K overfit guard): with holdout_frac
+        # > 0 a candidate must also hold on the newest world share (temporal
+        # split) before redeploy. 0 = off, the full-history decision alone —
+        # enable deliberately, e.g. holdout_frac: 0.3.
+        holdout_frac: 0
       - backend: ops_policy_evolve_step
       # Round-10: dream-calibrate the retrieval boost weights into
       # metadata/ops_policy/ranking.json; travels to edges via muscle_list.
       - backend: ops_ranking_calibrate_step
+      # Round 9, anchor position 4: plot the cross-generation Pareto front
+      # (winner λ mixes) and the per-generation hypervolume series from the
+      # evolution log into metadata/ops_policy/pareto_report.json. Read-only
+      # chart; shared Response contract writes only metadata["pareto"].
+      - backend: ops_pareto_report_step
 
   ops_policy_evolve_cron:
     backend: cron
@@ -346,6 +376,30 @@ jobs:
       # Ledger and reverse index rebuild last: both see the post-repair graph.
       - backend: ops_evidence_step
       - backend: ops_source_index_step
+      # Ledger replay last of all (Apiary §4.1): rebuild expected state from
+      # the unified event log (promote+demote / ideal.update / policy.deploy)
+      # and diff against the post-maintenance on-disk state - drift report
+      # only, read-only, never a mutation.
+      - backend: ops_ledger_replay_step
+
+  # Ledger replay (Apiary §4.1 dispatcher recovery from the record): rebuild
+  # the muscle set / ideal point / deployed policy from events and diff
+  # against on-disk state; no ledger in the workspace -> skipped, no drift
+  # claims. Read-only, deterministic, no LLM.
+  ops_ledger_replay:
+    backend: base
+    enable_serve: true
+    description: >-
+      Replay the unified event log into the state it should have produced
+      (muscle set from promote/demote, ideal point from ideal.update, deployed
+      policy from policy.deploy) and diff against on-disk state; per-item
+      verdicts are match / drift / unreconstructible, and a missing ledger
+      skips instead of reporting drift.
+    parameters:
+      type: object
+      properties: {}
+    steps:
+      - backend: ops_ledger_replay_step
 
   # Generalize operator (Harmony Harness): audit muscle scope placement.
   ops_generalize:

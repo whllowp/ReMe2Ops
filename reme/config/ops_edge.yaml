@@ -240,7 +240,14 @@ jobs:
 
   # Live connector session: muscle promotions reach the edge in seconds.
   # Drop this job (or lose 'websockets') and the sync cron remains the
-  # fallback path. Reconnects use the background supervisor's backoff.
+  # fallback path. Reconnects use the background supervisor's backoff and
+  # the seq-cursor replay protocol (round 4): the client persists
+  # metadata/ops_connector/cursor.json {seq, event_id}, sends
+  # replay{since_seq} on reconnect and gets ONE replay.batch frame (a single
+  # reconcile at batch end, not per event); a cursor ahead of a cleared
+  # ledger gets replay.reset -> full HTTP sync, then the cursor re-baselines
+  # on the server head. Cursor-less clients keep the old full-sync-on-welcome.
+  # Protocol only — no new job.
   ops_connector:
     backend: ops_connector
     cloud_host: ${OPS_CLOUD_HOST:-127.0.0.1}

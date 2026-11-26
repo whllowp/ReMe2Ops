@@ -33,6 +33,8 @@ from pathlib import Path
 
 from ...components import R
 from ..base_step import BaseStep
+from .connector import emit_domain_event
+from .pareto import non_dominated
 from .replay import build_session_trees
 from .usage import now_iso, read_usage_records, usage_file_path
 
@@ -110,19 +112,17 @@ def replay_ranking_objective(trees: list[list[dict]], boosts: dict) -> dict:
 
 
 def pareto_front(candidates: list[dict]) -> list[dict]:
-    """Non-dominated candidates over (objective max, boost L1 norm min)."""
-    return sorted(
-        [
-            candidate
-            for candidate in candidates
-            if not any(
-                other["objective"] >= candidate["objective"]
-                and other["boost_l1"] <= candidate["boost_l1"]
-                and (other["objective"] > candidate["objective"] or other["boost_l1"] < candidate["boost_l1"])
-                for other in candidates
-            )
-        ],
-        key=lambda candidate: (-candidate["objective"], candidate["boost_l1"]),
+    """Non-dominated candidates over (objective max, boost L1 norm min).
+
+    Round 9: a thin wrapper over the shared dominance definition
+    (:func:`pareto.non_dominated`) — output byte-identical to the inline
+    logic it replaced.
+    """
+    return non_dominated(
+        candidates,
+        maximize_keys=("objective",),
+        minimize_keys=("boost_l1",),
+        tie_keys=("-objective", "boost_l1"),
     )
 
 
@@ -199,6 +199,16 @@ class OpsRankingCalibrateStep(BaseStep):
         path = ranking_policy_path(workspace, metadata_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+        # Shared-Response contract: normally only metadata["ranking_calib"] is
+        # written; the events_dropped marker appears solely when the unified
+        # log could not take the ranking.calibrate event (loud degradation).
+        event = emit_domain_event(self.app_context, "ranking.calibrate", {
+            "path": path.relative_to(workspace).as_posix(),
+            "policy": payload,
+        })
+        if not event["logged"]:
+            self.context.response.metadata["events_dropped"] = event["reason"]
 
         self.context.response.metadata["ranking_calib"] = {
             "skipped": "",

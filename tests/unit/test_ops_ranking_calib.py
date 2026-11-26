@@ -427,7 +427,13 @@ async def test_search_malformed_snapshot_falls_back_to_builtin(tmp_path, monkeyp
 def test_policy_anchor_carries_ranking_calibration():
     cloud = _load_config("ops_cloud.yaml")
     backends = [step["backend"] for step in cloud["jobs"]["ops_policy_evolve"]["steps"]]
-    assert backends == ["ops_replay_step", "ops_policy_evolve_step", "ops_ranking_calibrate_step"]
+    # Round 9 appended the pareto report chart as anchor position 4.
+    assert backends == [
+        "ops_replay_step",
+        "ops_policy_evolve_step",
+        "ops_ranking_calibrate_step",
+        "ops_pareto_report_step",
+    ]
     cron = cloud["jobs"]["ops_policy_evolve_cron"]
     assert [step["backend"] for step in cron["steps"]] == backends  # shared anchor
     edge = _load_config("ops_edge.yaml")

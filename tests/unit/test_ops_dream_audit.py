@@ -218,7 +218,9 @@ async def test_audit_stamps_ledger_mirror_and_note(tmp_path, monkeypatch):
     )
     wrapper = FakeWrapper(
         [
-            {"path": MUSCLE_A, "status": "conflict", "correction": "order is --force first"},
+            # Round-8 citation gate: the correction must quote the transcript
+            # verbatim ("user: disk full; --force failed", 31 chars >= 24).
+            {"path": MUSCLE_A, "status": "conflict", "correction": "user: disk full; --force failed"},
         ],
     )
     step = _step(tmp_path, agent_wrapper=wrapper)
@@ -256,7 +258,7 @@ async def test_audit_stamps_ledger_mirror_and_note(tmp_path, monkeypatch):
     assert post.metadata["verified_status"] == "conflict"  # decoration stamp
     note = tmp_path / meta["note"]
     assert note.is_file() and note.relative_to(tmp_path).as_posix().startswith("daily/2026-11-16/ops-audit-")
-    assert "--force first" in note.read_text(encoding="utf-8")
+    assert "--force failed" in note.read_text(encoding="utf-8")  # the quoted correction
     state = json.loads(audit_state_path(tmp_path, "metadata").read_text(encoding="utf-8"))
     assert state["audited_count"] == 2  # cursor advanced
     kinds = [name for name, _ in writes]
@@ -392,3 +394,63 @@ async def test_audit_empty_mirror_is_noop(tmp_path):
     response = await step(RuntimeContext())
     assert response.answer == "No muscle SOPs to audit"
     assert response.metadata["ops_audit"]["audited"] == 0
+
+
+@pytest.mark.asyncio
+async def test_counter_only_branch_is_exempt_from_citation_gate(tmp_path, monkeypatch):
+    """Counters have a fixed placeholder ground truth (nothing quotable):
+    a conflict correction passes the gate uncited and the note is written."""
+    monkeypatch.setattr("reme.steps.ops.dream_audit.llm_available", lambda step: True)
+    _write_mirror(tmp_path, MUSCLE_A, "runbook body v1", {"name": "a", "description": "Disk cleanup"})
+    _append_usage(tmp_path, [
+        {"ts": "t1", "path": MUSCLE_A, "outcome": "solved"},  # no session, no query -> counters
+        {"ts": "t2", "path": MUSCLE_A, "outcome": "failed"},
+    ])
+    correction = "the runbook misses the cache-flush step entirely"  # quotes nothing
+    wrapper = FakeWrapper([{"path": MUSCLE_A, "status": "conflict", "correction": correction}])
+    step = _step(tmp_path, agent_wrapper=wrapper)
+    writes: dict[str, dict] = {}
+
+    async def fake_run_job(name, /, **kwargs):
+        writes[name] = kwargs
+        return Mock(success=True, answer="ok")
+
+    step.run_job = AsyncMock(side_effect=fake_run_job)
+    response = await step(RuntimeContext(date="2026-11-16"))
+
+    meta = response.metadata["ops_audit"]
+    assert meta["verdicts"][0]["correction"] == correction  # not suppressed
+    assert "evidence_verified" not in meta["verdicts"][0]  # branch exempt, gate never engaged
+    assert meta["note"]
+    assert correction in writes["write"]["content"]  # the note carries the uncited correction
+
+
+@pytest.mark.asyncio
+async def test_uncited_conflict_correction_is_suppressed(tmp_path, monkeypatch):
+    """Session evidence with an invented correction: conflict stands, the
+    unquoted correction is dropped and no note is written."""
+    monkeypatch.setattr("reme.steps.ops.dream_audit.llm_available", lambda step: True)
+    _write_mirror(tmp_path, MUSCLE_A, "runbook body v1", {"name": "a", "description": "Disk cleanup"})
+    _append_usage(tmp_path, [
+        {"ts": "t1", "path": MUSCLE_A, "outcome": "failed", "session_id": "sess-9"},
+    ])
+    wrapper = FakeWrapper([
+        {"path": MUSCLE_A, "status": "conflict", "correction": "entirely invented fix proposal"},
+    ])
+    step = _step(tmp_path, agent_wrapper=wrapper)
+
+    async def fake_run_job(name, /, **kwargs):
+        if name == "session_read":
+            response = Mock()
+            response.answer = {"messages": [{"role": "user", "content": "the runbook misfired on this host"}]}
+            return response
+        return Mock(success=True, answer="ok")
+
+    step.run_job = AsyncMock(side_effect=fake_run_job)
+    response = await step(RuntimeContext(date="2026-11-16"))
+
+    meta = response.metadata["ops_audit"]
+    verdict = meta["verdicts"][0]
+    assert verdict["status"] == "conflict"  # the stamp stands
+    assert verdict["correction"] == "" and verdict["evidence_verified"] is False  # note suppressed
+    assert meta["note"] is None
